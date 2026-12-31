@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini Browser</title>
+<style>
+:root{--bg:#dfe7ee;--bar:#17324d;--panel:#fff;--ink:#132537;--hot:#ffb000}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:14px "Segoe UI",system-ui,sans-serif}
+header{display:flex;gap:6px;padding:8px;background:var(--bar);color:#fff}
+button{border:0;border-radius:6px;padding:7px 11px;background:#ffffff26;color:inherit;cursor:pointer;font:inherit}
+button:focus-visible,input:focus-visible{outline:3px solid var(--hot)}
+form{flex:1;display:flex;gap:6px;min-width:0}
+input{flex:1;min-width:0;border:0;border-radius:18px;padding:7px 14px;font:inherit}
+#shield{background:var(--hot);color:#000;white-space:nowrap}
+main{flex:1;display:flex;min-height:0}
+iframe{flex:1;border:0;background:#fff;min-width:0}
+aside{width:280px;overflow:auto;background:var(--panel);padding:12px;border-left:4px solid var(--hot)}
+aside h2{font-size:16px;margin:0 0 8px}
+.v{padding:8px 0;border-bottom:1px solid #ccd;word-break:break-all}
+.v b{display:block}
+.v button{background:var(--bar);color:#fff;margin:6px 4px 0 0;padding:4px 9px}
+@media(max-width:700px){main{flex-direction:column}aside{width:auto;height:32%;border-left:0;border-top:4px solid var(--hot)}header{flex-wrap:wrap}form{order:2;flex-basis:100%}}
+</style>
+</head>
+<body>
+<noscript><p style="margin:0;padding:12px;background:#ffb000">This viewer is not running JavaScript, so the browser cannot work here. Open this file in Chrome, Edge or Firefox.</p></noscript>
+<header>
+  <button id="back" aria-label="Back">◀</button>
+  <button id="fwd" aria-label="Forward">▶</button>
+  <button id="reload" aria-label="Reload">⟳</button>
+  <form id="nav"><input id="url" placeholder="Type a URL or search" autocomplete="off"><button>Go</button></form>
+  <button id="shield">Popups blocked: 0</button>
+</header>
+<main>
+  <iframe id="page" title="Page" allow="autoplay; fullscreen; encrypted-media"></iframe>
+  <aside><h2>Videos</h2><div id="list"></div></aside>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let hist = [], pos = -1, blocked = 0;
+
+const home = `<body style="font:16px system-ui;padding:24px"><h2>Mini Browser</h2>
+<p>Enter a website, a direct video link (.mp4, .webm) or a YouTube link.</p>
+<p>Pages load through a public relay, so don't sign in to any account here.</p>`;
+
+const ADS = /doubleclick|googlesyndication|googleadservices|adservice\.|popads|popcash|propellerads|onclickads|adsterra|exoclick|taboola|outbrain/i;
+// Runs inside every proxied page
+function agent() {
+  const send = m => parent.postMessage(m, '*');
+  window.open = () => { send({ type: 'blocked' }); return null; };
+  addEventListener('click', e => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (!a || !/^https?:/.test(a.href)) return;
+    e.preventDefault();
+    if (ADS.test(a.href)) send({ type: 'blocked' });
+    else send({ type: 'go', url: a.href });
+  }, true);
+  addEventListener('submit', e => {
+    const f = e.target;
+    if (f.method !== 'get') return;
+    e.preventDefault();
+    const u = new URL(f.action);
+    u.search = new URLSearchParams(new FormData(f));
+    send({ type: 'go', url: u.href });
+  }, true);
+  const last = new Map();
+  setInterval(() => {
+    document.querySelectorAll('video, iframe[src]').forEach(el => {
+      if (el.tagName === 'IFRAME' && ADS.test(el.src)) { el.remove(); send({ type: 'blocked' }); return; }
+      if (el.tagName === 'IFRAME' && !/youtube|vimeo|dailymotion|player|embed/i.test(el.src)) return;
+      const src = el.currentSrc || el.src || (el.querySelector('source') || {}).src;
+      if (!src) return;
+      const state = el.tagName === 'IFRAME' ? 'Embedded player' : el.paused ? 'Paused' : 'Playing';
+      if (last.get(src) === state) return;
+      last.set(src, state);
+      send({ type: 'video', src, state, w: el.videoWidth, h: el.videoHeight });
+    });
+  }, 1000);
+}
+
+// Public relays fetch the page, so no server of your own is needed
+const RELAYS = ['https://api.allorigins.win/raw?url=', 'https://api.codetabs.com/v1/proxy?quest=', 'https://corsproxy.io/?url='];
+let job = 0;
+async function load(u){
+  const id = ++job, f = $('page');
+  f.setAttribute('sandbox','allow-scripts allow-forms');
+  f.srcdoc = '<p style="font:16px system-ui;padding:24px">Loading…</p>';
+  const errors = [];
+  for (const relay of RELAYS){
+    try {
+      const r = await fetch(relay + encodeURIComponent(u), {signal: AbortSignal.timeout(15000)});
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      let html = await r.text();
+      if (id !== job) return;
+      html = html.replace(/<meta[^>]+http-equiv=["']?(content-security-policy|refresh)[^>]*>/gi, '')
+        .replace(/<script\b[^>]*\bsrc=["'][^"']*["'][^>]*>\s*<\/script>/gi, t => ADS.test(t) ? '' : t);
+      const inject = `<base href="${u.replace(/"/g,'&quot;')}"><script>const ADS=${ADS};(${agent})()<\/script>`;
+      f.srcdoc = /<head[^>]*>/i.test(html) ? html.replace(/<head[^>]*>/i, m => m + inject) : inject + html;
+      return;
+    } catch (e) { errors.push(new URL(relay).hostname + ': ' + e.message); }
+    if (id !== job) return;
+  }
+  if (id !== job) return;
+  const safe = t => t.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+  f.srcdoc = `<body style="font:16px system-ui;padding:24px"><h3>Could not load this page</h3>
+    <p>${errors.map(safe).join('<br>')}</p>
+    <p>If every line says "Failed to fetch", you may be offline or viewing this in an app preview that blocks the internet. Download the file and open it in Chrome or Edge.</p>
+    <button onclick="parent.postMessage({type:'direct'},'*')">Try opening directly</button>`;
+}
+
+function fix(t){
+  t = t.trim();
+  if (/^https?:\/\//i.test(t)) return t;
+  if (/^[^\s]+\.[a-z]{2,}(\/\S*)?$/i.test(t)) return 'https://' + t;
+  return 'https://duckduckgo.com/html/?q=' + encodeURIComponent(t);
+}
+function go(u, push = true){
+  u = fix(u);
+  job++;
+  if (push){ hist = hist.slice(0, ++pos); hist.push(u); }
+  $('url').value = u; $('list').innerHTML = ''; seen.clear(); empty();
+  const f = $('page'), yt = u.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/shorts\/)([\w-]{11})/);
+  f.removeAttribute('srcdoc');
+  // No allow-popups and no allow-top-navigation: the browser itself blocks popups and redirects
+  if (yt){
+    f.setAttribute('sandbox','allow-scripts allow-same-origin allow-presentation');
+    f.src = 'https://www.youtube.com/embed/' + yt[1] + '?autoplay=1';
+    add({src:u, state:'YouTube player'});
+  } else if (/\.(mp4|webm|ogv|m3u8)(\?|$)/i.test(u)){
+    f.setAttribute('sandbox','allow-scripts');
+    f.srcdoc = `<body style="margin:0;background:#000"><video src="${u.replace(/"/g,'&quot;')}" controls autoplay style="width:100%;height:100vh"></video><script>
+      const v=document.querySelector('video');
+      const s=()=>parent.postMessage({type:'video',src:v.src,state:v.paused?'Paused':'Playing',w:v.videoWidth,h:v.videoHeight},'*');
+      ['play','pause','loadedmetadata'].forEach(e=>v.addEventListener(e,s));<\/script>`;
+  } else {
+    load(u);
+  }
+}
+
+const seen = new Map();
+function empty(){ if (!seen.size) $('list').textContent = 'No video detected yet.'; }
+function add(v){
+  if (!seen.size) $('list').innerHTML = '';
+  let el = seen.get(v.src);
+  if (!el){ el = document.createElement('div'); el.className = 'v'; seen.set(v.src, el); $('list').append(el); }
+  el.textContent = '';
+  const b = document.createElement('b');
+  b.textContent = v.state + (v.w ? `, ${v.w}×${v.h}` : '');
+  el.append(b, v.src.slice(0, 160), document.createElement('br'));
+  const btn = (label, fn) => { const x = document.createElement('button'); x.textContent = label; x.onclick = fn; el.append(x); };
+  if (/^https?:/.test(v.src)){
+    btn('Open', () => go(v.src));
+    btn('Copy link', () => navigator.clipboard.writeText(v.src));
+  }
+}
+
+addEventListener('message', e => {
+  if (e.source !== $('page').contentWindow) return;
+  const d = e.data || {};
+  if (d.type === 'video' && typeof d.src === 'string') add(d);
+  if (d.type === 'blocked') $('shield').textContent = 'Popups blocked: ' + (++blocked);
+  if (d.type === 'direct' && pos >= 0){
+    const f = $('page'); f.removeAttribute('srcdoc');
+    f.setAttribute('sandbox','allow-scripts allow-forms allow-same-origin');
+    f.src = hist[pos];   // many sites refuse this and stay blank
+  }
+  if (d.type === 'go' && /^https?:/.test(d.url)) go(d.url);
+});
+
+$('nav').onsubmit = e => { e.preventDefault(); if ($('url').value.trim()) go($('url').value); };
+$('back').onclick = () => { if (pos > 0) go(hist[--pos], false); };
+$('fwd').onclick = () => { if (pos < hist.length - 1) go(hist[++pos], false); };
+$('reload').onclick = () => { if (pos >= 0) go(hist[pos], false); };
+$('shield').onclick = () => { blocked = 0; $('shield').textContent = 'Popups blocked: 0'; };
+$('page').setAttribute('sandbox','');
+$('page').srcdoc = home;
+empty();
+</script>
+</body>
+</html>
